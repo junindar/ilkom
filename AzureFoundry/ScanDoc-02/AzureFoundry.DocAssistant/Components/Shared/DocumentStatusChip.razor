@@ -1,0 +1,23 @@
+<span class="chip @ClassFor(Status)">@LabelFor(Status)</span>
+
+@code {
+    [Parameter, EditorRequired]
+    public DocumentStatus Status { get; set; }
+
+    private static string LabelFor(DocumentStatus status) => status switch
+    {
+        DocumentStatus.Unread => "Not read yet",
+        DocumentStatus.Ready => "Not extracted yet",
+        DocumentStatus.Structured => "Ready to approve",
+        DocumentStatus.NeedsReview => "Needs review",
+        DocumentStatus.Verified => "Verified",
+        _ => "",
+    };
+
+    private static string ClassFor(DocumentStatus status) => status switch
+    {
+        DocumentStatus.Structured => "chip-neutral",
+        DocumentStatus.Verified => "chip-ok",
+        _ => "",
+    };
+}

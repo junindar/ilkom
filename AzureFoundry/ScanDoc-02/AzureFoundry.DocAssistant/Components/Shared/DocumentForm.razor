@@ -1,0 +1,341 @@
+@using System.Globalization
+@inject DocumentExtractionService Service
+@inject DocumentDefinitionRegistry Registry
+@inject IJSRuntime JS
+
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+    <h2 class="h5 mb-0">@Definition.Name</h2>
+    <span class="badge text-bg-info-subtle text-info-emphasis border border-info-subtle">AI-extracted</span>
+    <DocumentStatusChip Status="Document.Status" />
+</div>
+
+@if (Definition.Sensitive)
+{
+    <div class="alert alert-warning d-flex flex-wrap align-items-center justify-content-between gap-2">
+        <p class="mb-0">
+            <strong>This document contains personal data.</strong>
+            Sensitive values are masked on screen. The image has already been sent to Foundry to be read.
+            Once you approve the data, delete the original image if you no longer need it.
+        </p>
+        <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="() => _showSensitive = !_showSensitive">
+            @(_showSensitive ? "Mask again" : "Show personal data")
+        </button>
+    </div>
+}
+
+@if (Document.Status == DocumentStatus.Verified && !IsDirty)
+{
+    <p class="text-success fw-semibold" role="status">You have approved this data.</p>
+}
+else if (_findings.Count > 0)
+{
+    <p class="text-warning-emphasis fw-semibold" role="status">
+        @_findings.Count note(s) need review@(Document.Status == DocumentStatus.Verified ? " (approval is voided if you save changes)" : " before you can approve").
+    </p>
+}
+else
+{
+    <p class="text-body-secondary" role="status">All checks passed.</p>
+}
+
+@foreach (var general in _findings.Where(f => f.Key is null))
+{
+    <p class="text-warning-emphasis small">@general.Message</p>
+}
+
+<div class="row g-3">
+    @foreach (var spec in Definition.Fields)
+    {
+        var inputId = "f-" + spec.Key;
+        var value = _edit.Fields.TryGetValue(spec.Key, out var v) ? v : null;
+        var masked = spec.Sensitive && !_showSensitive;
+        var notes = _findings.Where(f => f.Key == spec.Key).ToList();
+
+        <div class="col-md-6">
+            <label class="form-label" for="@inputId">@spec.Label@(spec.Required ? " *" : "")</label>
+            @if (masked)
+            {
+                <div id="@inputId" class="form-control-plaintext font-monospace" tabindex="0">@(Masking.Mask(value).Length == 0 ? "-" : Masking.Mask(value))</div>
+            }
+            else
+            {
+                <input id="@inputId" class="form-control @(notes.Count > 0 ? "is-invalid" : "")" type="@InputTypeFor(spec, value)"
+                       inputmode="@(spec.Type is FieldType.Money or FieldType.Number ? "decimal" : null)"
+                       disabled="@Busy"
+                       @bind="_edit.Fields[spec.Key]" @bind:event="oninput" @bind:after="Check" />
+            }
+
+            @foreach (var n in notes)
+            {
+                <div class="form-text text-warning-emphasis">Needs review: @n.Message</div>
+            }
+
+            @if (FieldEdited(spec.Key))
+            {
+                <div class="form-text">Edited. AI result: @(ShowOriginal(spec))</div>
+            }
+        </div>
+        //Sintaks detail pada project lampiran
+    }
+</div>
+
+@if (Definition.ItemsName is not null)
+{
+    <div class="mt-4">
+        <h3 class="h6">@Definition.ItemsName</h3>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle">
+                <thead>
+                    <tr>
+                        @foreach (var column in Definition.ItemColumns)
+                        {
+                            <th scope="col">@column.Label</th>
+                        }
+                        <th scope="col"><span class="visually-hidden">Actions</span></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @for (var i = 0; i < _edit.Items.Count; i++)
+                    {
+                        var row = _edit.Items[i];
+                        var number = i + 1;
+                        <tr>
+                            @foreach (var column in Definition.ItemColumns)
+                            {
+                                var hasIssue = _findings.Any(f => f.Key == ValidationFinding.ItemKey(number, column.Key));
+                                <td>
+                                    <input class="form-control form-control-sm @(hasIssue ? "is-invalid" : "")" type="text"
+                                           inputmode="@(column.Type is FieldType.Money or FieldType.Number ? "decimal" : null)"
+                                           aria-label="@column.Label row @number"
+                                           disabled="@Busy"
+                                           @bind="row[column.Key]" @bind:event="oninput" @bind:after="Check" />
+                                </td>
+                            }
+                            <td>
+                                <button type="button" class="btn btn-sm btn-link text-danger" disabled="@Busy"
+                                        aria-label="Delete row @number" @onclick="() => RemoveRow(row)">
+                                    Delete
+                                </button>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+
+        @foreach (var f in _findings.Where(f => f.Key is not null && f.Key.StartsWith("item:", StringComparison.Ordinal)))
+        {
+            <p class="text-warning-emphasis small">Needs review: @ItemMessage(f)</p>
+        }
+
+        @if (ItemsEdited)
+        {
+            <p class="text-body-secondary small">You have changed these rows from the AI result.</p>
+        }
+
+        <button type="button" class="btn btn-sm btn-outline-secondary" disabled="@Busy" @onclick="AddRow">Add row</button>
+    </div>
+}
+
+<div class="d-flex flex-wrap gap-2 mt-4 pt-3 border-top">
+    <button type="button" class="btn btn-primary" disabled="@(Busy || !IsDirty)" @onclick="SaveAsync">Save changes</button>
+
+    @if (Document.Status != DocumentStatus.Verified)
+    {
+        <button type="button" class="btn btn-primary" disabled="@(Busy || IsDirty)" @onclick="ApproveAsync">
+            @(_findings.Count > 0 ? "Approve despite the notes" : "Approve data")
+        </button>
+    }
+
+    @if (Document.OriginalData is not null && (IsDirty || !_normalized.EqualsData(Document.OriginalData)))
+    {
+        <button type="button" class="btn btn-outline-secondary" disabled="@Busy" @onclick="RevertToAiResult">Revert to AI result</button>
+    }
+
+    @if (Document.Status == DocumentStatus.Verified && Definition.Sensitive && Document.HasFile)
+    {
+        <button type="button" class="btn btn-outline-secondary" disabled="@Busy" @onclick="DeleteImageAsync">Delete original image</button>
+    }
+</div>
+
+@if (IsDirty && Document.Status != DocumentStatus.Verified)
+{
+    <p class="form-text mt-2">Save your changes before approving.</p>
+}
+
+@if (Document.Status != DocumentStatus.Verified && Document.HasFile)
+{
+    <div class="d-flex flex-wrap align-items-center gap-2 mt-3 text-body-secondary">
+        <label for="kind-again" class="mb-0">Wrong kind? Change it and re-extract</label>
+        <select id="kind-again" class="form-select form-select-sm w-auto" disabled="@Busy" @bind="_reextractKind">
+            @foreach (var d in Options)
+            {
+                <option value="@d.docClassification">@d.Name</option>
+            }
+        </select>
+        <button type="button" class="btn btn-sm btn-outline-secondary" disabled="@Busy" @onclick="ReExtractAsync">Re-extract</button>
+    </div>
+}
+
+@code {
+    private DocumentData _edit = new();
+    private DocumentData _normalized = new();
+    private IReadOnlyList<ValidationFinding> _findings = [];
+    private DocumentData? _sourceData;
+    private string? _sourceId;
+    private bool _showSensitive;
+    private DocumentClassification _reextractKind;
+
+    [Parameter, EditorRequired]
+    public Document Document { get; set; } = default!;
+
+    [Parameter, EditorRequired]
+    public IDocumentDefinition Definition { get; set; } = default!;
+
+    [Parameter]
+    public bool Busy { get; set; }
+
+    [Parameter]
+    public EventCallback<DocumentData> OnSave { get; set; }
+
+    [Parameter]
+    public EventCallback OnApprove { get; set; }
+
+    [Parameter]
+    public EventCallback OnDeleteImage { get; set; }
+
+    [Parameter]
+    public EventCallback<DocumentClassification> OnReExtract { get; set; }
+
+    private IEnumerable<IDocumentDefinition> Options =>
+        Registry.All.OrderBy(d => d.docClassification == DocumentClassification.Other ? int.MaxValue : (int)d.docClassification);
+
+    private bool IsDirty => !_normalized.EqualsData(Document.Data);
+
+    private bool ItemsEdited =>
+        Document.OriginalData is not null &&
+        !new DocumentData { Items = _normalized.Items }.EqualsData(new DocumentData { Items = Document.OriginalData.Items });
+
+    protected override void OnParametersSet()
+    {
+        if (_sourceId != Document.Id)
+        {
+            _showSensitive = false;
+        }
+
+        if (_sourceId != Document.Id || !ReferenceEquals(_sourceData, Document.Data))
+        {
+            _sourceId = Document.Id;
+            _sourceData = Document.Data;
+            _edit = (Document.Data ?? new DocumentData()).Clone();
+            _reextractKind = Document.docClassification ?? DocumentClassification.Other;
+            FillMissingKeys();
+            Check();
+        }
+    }
+
+    private void FillMissingKeys()
+    {
+        foreach (var spec in Definition.Fields)
+        {
+            _edit.Fields.TryAdd(spec.Key, null);
+        }
+
+        foreach (var row in _edit.Items)
+        {
+            foreach (var column in Definition.ItemColumns)
+            {
+                row.TryAdd(column.Key, null);
+            }
+        }
+    }
+
+    private void Check()
+    {
+        _normalized = _edit.Normalized(Definition);
+        _findings = Service.Check(Definition.docClassification, _edit);
+    }
+
+    private void AddRow()
+    {
+        _edit.Items.Add(Definition.ItemColumns.ToDictionary(k => k.Key, _ => (string?)null));
+        Check();
+    }
+
+    private void RemoveRow(Dictionary<string, string?> row)
+    {
+        _edit.Items.Remove(row);
+        Check();
+    }
+
+    private void RevertToAiResult()
+    {
+        _edit = Document.OriginalData!.Clone();
+        FillMissingKeys();
+        Check();
+    }
+
+    private Task SaveAsync() => OnSave.InvokeAsync(_edit);
+
+    private async Task ApproveAsync()
+    {
+        if (_findings.Count > 0)
+        {
+            var confirmed = await JS.InvokeAsync<bool>("confirm", $"There are still {_findings.Count} notes. Approve the data as it is?");
+            if (!confirmed)
+            {
+                return;
+            }
+        }
+
+        await OnApprove.InvokeAsync();
+    }
+
+    private async Task DeleteImageAsync()
+    {
+        var confirmed = await JS.InvokeAsync<bool>("confirm", "Delete the original image for this document? The data and text will remain, but the image cannot be recovered.");
+        if (confirmed)
+        {
+            await OnDeleteImage.InvokeAsync();
+        }
+    }
+
+    private async Task ReExtractAsync()
+    {
+        if (IsDirty || (Document.OriginalData is not null && !_normalized.EqualsData(Document.OriginalData)))
+        {
+            var confirmed = await JS.InvokeAsync<bool>("confirm", "Your changes will be replaced by a new extraction result. Continue?");
+            if (!confirmed)
+            {
+                return;
+            }
+        }
+
+        await OnReExtract.InvokeAsync(_reextractKind);
+    }
+
+    private bool FieldEdited(string key) => Document.OriginalData is not null && Document.OriginalData.Value(key) != _normalized.Value(key);
+
+    private string ShowOriginal(FieldSpec spec)
+    {
+        var original = Document.OriginalData?.Value(spec.Key);
+        return spec.Sensitive && !_showSensitive ? Masking.Mask(original) : original ?? "(empty)";
+    }
+
+    private static string InputTypeFor(FieldSpec spec, string? value) =>
+        spec.Type == FieldType.Date &&
+        (string.IsNullOrWhiteSpace(value) || DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
+            ? "date"
+            : "text";
+
+    private static string ItemMessage(ValidationFinding f)
+    {
+        if (f.Message.StartsWith("Row", StringComparison.Ordinal))
+        {
+            return f.Message;
+        }
+
+        var parts = f.Key!.Split(':');
+        return parts.Length >= 2 ? $"Row {parts[1]}: {f.Message}" : f.Message;
+    }
+}
